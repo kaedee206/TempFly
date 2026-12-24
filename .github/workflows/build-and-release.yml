@@ -1,0 +1,125 @@
+name: Build & Release TempFly JAR
+
+on:
+  push:
+    branches:
+      - Master
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - Master
+      - main
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag (e.g. v3.1.7; leave empty to update rolling "latest" release)'
+        required: false
+        default: ''
+      prerelease:
+        description: 'Mark as pre-release'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-release:
+    name: Build JAR & Publish Release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup JDK 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+          cache-dependency-path: TempFly/pom.xml
+
+      - name: Build & package JAR with Maven
+        run: mvn -f TempFly/pom.xml -B clean package
+
+      - name: Collect JAR artifact & SHA-256 checksum
+        id: pkg
+        run: |
+          JAR_PATH=$(find TempFly/target -maxdepth 1 -type f -name '*.jar' ! -name 'original-*.jar' ! -name '*-sources.jar' ! -name '*-javadoc.jar' | head -n 1)
+          if [ -z "$JAR_PATH" ]; then
+            echo "ERROR: No packaged JAR found in TempFly/target" >&2
+            exit 1
+          fi
+
+          JAR_NAME=$(basename "$JAR_PATH")
+          mkdir -p dist
+          cp "$JAR_PATH" "dist/${JAR_NAME}"
+          (cd dist && sha256sum "${JAR_NAME}" > "${JAR_NAME}.sha256")
+
+          echo "jar_name=${JAR_NAME}" >> "$GITHUB_OUTPUT"
+          echo "jar_file=dist/${JAR_NAME}" >> "$GITHUB_OUTPUT"
+          echo "sha_file=dist/${JAR_NAME}.sha256" >> "$GITHUB_OUTPUT"
+          ls -lh dist/
+
+      - name: Upload JAR as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.pkg.outputs.jar_name }}
+          path: |
+            ${{ steps.pkg.outputs.jar_file }}
+            ${{ steps.pkg.outputs.sha_file }}
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          JAR_NAME: ${{ steps.pkg.outputs.jar_name }}
+          JAR_FILE: ${{ steps.pkg.outputs.jar_file }}
+          SHA_FILE: ${{ steps.pkg.outputs.sha_file }}
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            TITLE="TempFly ${TAG}"
+            PRERELEASE_FLAG=""
+            if [[ "$TAG" == *-* ]]; then
+              PRERELEASE_FLAG="--prerelease"
+            fi
+          elif [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && -n "${{ inputs.release_tag }}" ]]; then
+            TAG="${{ inputs.release_tag }}"
+            TITLE="TempFly ${TAG}"
+            PRERELEASE_FLAG=""
+            if [[ "${{ inputs.prerelease }}" == "true" ]]; then
+              PRERELEASE_FLAG="--prerelease"
+            fi
+          else
+            # Rolling release updated automatically on every push to Master/main
+            TAG="latest"
+            TITLE="TempFly Latest Build (${JAR_NAME%.jar})"
+            PRERELEASE_FLAG="--prerelease"
+          fi
+
+          NOTES=$(printf 'Automated build from commit `%s`.\n\n### Checksum (SHA-256)\n```text\n%s\n```' \
+            "${GITHUB_SHA::7}" "$(cat "$SHA_FILE")")
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$JAR_FILE" "$SHA_FILE" --clobber
+            gh release edit "$TAG" --target "$GITHUB_SHA" --title "$TITLE" --notes "$NOTES"
+          else
+            gh release create "$TAG" "$JAR_FILE" "$SHA_FILE" \
+              --target "$GITHUB_SHA" \
+              --title "$TITLE" \
+              --notes "$NOTES" \
+              --generate-notes \
+              $PRERELEASE_FLAG
+          fi
